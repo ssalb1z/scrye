@@ -1,0 +1,17 @@
+# Inference service deps — all install cleanly on arm64 macOS / Python 3.12.
+fastapi>=0.110
+uvicorn[standard]>=0.29
+pydantic>=2
+numpy>=1.26,<2
+
+# Models
+torch>=2.2
+torchvision>=0.17
+torchaudio>=2.2
+transformers>=4.40          # SigLIP (video+text) and CLAP (audio+text)
+sentence-transformers>=2.7  # bge (transcript text)
+faster-whisper>=1.0         # transcription (CTranslate2, CPU)
+
+# I/O
+pillow>=10        # frame loading for SigLIP
+soundfile>=0.12   # wav loading for CLAP

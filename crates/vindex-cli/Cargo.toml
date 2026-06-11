@@ -1,0 +1,13 @@
+[package]
+name = "vindex-cli"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "vindex"
+path = "src/main.rs"
+
+[dependencies]
+vindex-core = { path = "../vindex-core" }
+clap.workspace = true
+anyhow.workspace = true
