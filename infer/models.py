@@ -19,6 +19,7 @@ similarity as a plain dot product.
 
 from __future__ import annotations
 
+import base64
 import threading
 from typing import Sequence
 
@@ -63,6 +64,23 @@ def l2_normalize(v: np.ndarray) -> np.ndarray:
     return v / np.clip(norm, 1e-12, None)
 
 
+def pack_matrix(v: np.ndarray) -> dict:
+    """Pack a vector/matrix as a base64 little-endian f32 blob + shape.
+
+    The wire protocol (DESIGN.md §7) returns vectors packed rather than as JSON
+    float arrays — for a long build that's thousands of 512/768-d vectors, and
+    base64'd little-endian f32 is ~3-4x smaller and far cheaper to parse than
+    JSON numbers. A 1-D input is returned as a `[1, D]` matrix so the Rust side
+    always decodes a 2-D shape.
+    """
+    m = np.ascontiguousarray(np.atleast_2d(np.asarray(v, dtype="<f4")))
+    return {
+        "shape": [int(m.shape[0]), int(m.shape[1])],
+        "dtype": "f32",
+        "data": base64.b64encode(m.tobytes()).decode("ascii"),
+    }
+
+
 def _pooled(out):
     """Extract the embedding tensor. transformers 5.x `get_*_features` may
     return a pooled-output object rather than a bare tensor."""
@@ -85,16 +103,42 @@ class Siglip:
 
     def embed_image(self, frame_paths: Sequence[str]) -> np.ndarray:
         """Embed frames and mean-pool into one window-level vector."""
+        return self.embed_image_batch([frame_paths])[0]
+
+    def embed_image_batch(self, windows: Sequence[Sequence[str]]) -> np.ndarray:
+        """Embed several windows at once, mean-pooling each window's frames.
+
+        Frames across all windows are embedded in a single forward pass (the
+        expensive part), then pooled back per window. Returns `[n_windows, D]`,
+        L2-normalized. Empty windows are skipped when flattening and filled with
+        a zero row (a window with no frames carries no visual evidence)."""
         from PIL import Image
 
-        if not frame_paths:
-            raise ValueError("no frames to embed")
-        images = [Image.open(p).convert("RGB") for p in frame_paths]
+        if not windows:
+            return np.zeros((0, 0), dtype=np.float32)
+        # Flatten frames, remembering which window each belongs to.
+        paths: list[str] = []
+        owner: list[int] = []
+        for wi, frame_paths in enumerate(windows):
+            for p in frame_paths:
+                paths.append(p)
+                owner.append(wi)
+        if not paths:
+            raise ValueError("no frames to embed across any window")
+
+        images = [Image.open(p).convert("RGB") for p in paths]
         inputs = self.processor(images=images, return_tensors="pt").to(device())
         with self._torch.no_grad():
             feats = _pooled(self.model.get_image_features(**inputs))  # [N, D]
         feats = l2_normalize(feats.float().cpu().numpy())  # normalize per frame
-        return feats.mean(axis=0)  # pooled (re-normalized by caller)
+        dim = feats.shape[1]
+
+        out = np.zeros((len(windows), dim), dtype=np.float32)
+        for wi in range(len(windows)):
+            rows = feats[[k for k, o in enumerate(owner) if o == wi]]
+            if len(rows):
+                out[wi] = rows.mean(axis=0)  # pooled; re-normalized below
+        return l2_normalize(out)
 
     def embed_text(self, texts: Sequence[str]) -> np.ndarray:
         # SigLIP's processor requires padding to a fixed max length (64).
@@ -151,13 +195,19 @@ class Clap:
         return wav
 
     def embed_audio(self, wav_path: str) -> np.ndarray:
-        wav = self._load_mono_48k(wav_path)
+        return self.embed_audio_batch([wav_path])[0]
+
+    def embed_audio_batch(self, wav_paths: Sequence[str]) -> np.ndarray:
+        """Embed several window wavs in one forward pass. Returns `[N, D]`."""
+        if not wav_paths:
+            return np.zeros((0, 0), dtype=np.float32)
+        wavs = [self._load_mono_48k(p) for p in wav_paths]
         inputs = self.processor(
-            audio=wav, sampling_rate=CLAP_SAMPLE_RATE, return_tensors="pt"
+            audio=wavs, sampling_rate=CLAP_SAMPLE_RATE, return_tensors="pt"
         ).to(device())
         with self._torch.no_grad():
-            vec = _pooled(self.model.get_audio_features(**inputs))  # [1, D]
-        return vec.float().cpu().numpy()[0]
+            vecs = _pooled(self.model.get_audio_features(**inputs))  # [N, D]
+        return vecs.float().cpu().numpy()
 
     def embed_text(self, texts: Sequence[str]) -> np.ndarray:
         inputs = self.processor(text=list(texts), padding=True, return_tensors="pt").to(
@@ -257,4 +307,16 @@ def loaded_detail() -> dict:
         "clap": _CLAP is not None,
         "bge": _BGE is not None,
         "whisper": _WHISPER is not None,
+    }
+
+
+def model_ids() -> dict:
+    """The checkpoints this service embeds with, by channel. Recorded in an
+    index at build time and re-checked at search time so a query can't be run
+    against vectors from a different model (silent garbage otherwise)."""
+    return {
+        "video": SIGLIP_CKPT,
+        "audio": CLAP_CKPT,
+        "speech": BGE_CKPT,
+        "whisper": WHISPER_SIZE,
     }

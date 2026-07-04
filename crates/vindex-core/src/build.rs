@@ -10,12 +10,13 @@ use crate::chunk::{chunk, ChunkParams};
 use crate::index::{IndexMeta, ModelIds, SpeechSegment, VideoIndex, INDEX_VERSION};
 use crate::infer::{
     self, EmbedAudioRequest, EmbedTextRequest, EmbedVideoRequest, InferClient, TextEncoder,
-    TranscribeRequest,
+    TranscribeRequest, VideoWindow,
 };
 use crate::types::TimeSpan;
 
-// Checkpoints the service uses, recorded in the index (keep in sync with
-// infer/models.py).
+// Fallback checkpoint ids, used only if the service's /health doesn't report
+// them (an older server); normally the index records what the service actually
+// loaded. Keep in sync with infer/models.py.
 pub const SIGLIP_CKPT: &str = "google/siglip-base-patch16-224";
 pub const CLAP_CKPT: &str = "laion/clap-htsat-unfused";
 pub const BGE_CKPT: &str = "BAAI/bge-small-en-v1.5";
@@ -24,6 +25,11 @@ pub const WHISPER_SIZE: &str = "small";
 /// Whisper segments longer than this are split on word timestamps so transcript
 /// ranges stay tight (DESIGN.md §3).
 const MAX_SEGMENT_LEN: f64 = 10.0;
+
+/// Windows embedded per inference request. Batching amortizes the per-call
+/// overhead (one forward pass over the batch instead of one per window); kept
+/// modest so a batch's frames don't blow the MPS memory budget.
+const EMBED_BATCH: usize = 16;
 
 /// Build an index from `input`, embedding each window through `client`.
 /// Intermediate ffmpeg artifacts go under `workdir` (caller owns/cleans it).
@@ -46,28 +52,40 @@ pub fn build_index(
     progress(&format!("embedding {n} windows (video + audio)"));
     let mut video_rows: Vec<Vec<f32>> = Vec::with_capacity(n);
     let mut audio_rows: Vec<Vec<f32>> = Vec::with_capacity(n);
-    for (i, w) in chunked.windows.iter().enumerate() {
-        let frame_paths: Vec<String> = w
-            .frame_paths
+    for batch in chunked.windows.chunks(EMBED_BATCH) {
+        let base = video_rows.len();
+        let items: Vec<VideoWindow> = batch
             .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        let v = client
-            .embed_video(&EmbedVideoRequest {
-                frame_paths,
+            .map(|w| VideoWindow {
+                frame_paths: w
+                    .frame_paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
                 window: w.span,
             })
-            .with_context(|| format!("embedding video window {i}"))?;
+            .collect();
+        let wav_paths: Vec<String> = batch
+            .iter()
+            .map(|w| w.wav_path.to_string_lossy().into_owned())
+            .collect();
+        let v = client
+            .embed_video(&EmbedVideoRequest { items })
+            .with_context(|| format!("embedding video windows {base}..{}", base + batch.len()))?;
         let a = client
-            .embed_audio(&EmbedAudioRequest {
-                wav_path: w.wav_path.to_string_lossy().into_owned(),
-            })
-            .with_context(|| format!("embedding audio window {i}"))?;
-        video_rows.push(v.vec);
-        audio_rows.push(a.vec);
-        if (i + 1) % 10 == 0 || i + 1 == n {
-            progress(&format!("  embedded {}/{n}", i + 1));
+            .embed_audio(&EmbedAudioRequest { wav_paths })
+            .with_context(|| format!("embedding audio windows {base}..{}", base + batch.len()))?;
+        if v.len() != batch.len() || a.len() != batch.len() {
+            bail!(
+                "service returned {} video / {} audio vectors for a batch of {}",
+                v.len(),
+                a.len(),
+                batch.len()
+            );
         }
+        video_rows.extend(v);
+        audio_rows.extend(a);
+        progress(&format!("  embedded {}/{n}", video_rows.len()));
     }
     let dim_video = video_rows[0].len();
     let dim_audio = audio_rows[0].len();
@@ -87,12 +105,12 @@ pub fn build_index(
         } else {
             progress(&format!("embedding {} transcript segments (bge)", units.len()));
             let texts: Vec<String> = units.iter().map(|(_, t)| t.clone()).collect();
-            let resp = client.embed_text(&EmbedTextRequest {
+            let vecs = client.embed_text(&EmbedTextRequest {
                 texts,
                 encoder: TextEncoder::Bge,
             })?;
-            let dim = resp.vecs.first().context("empty bge response")?.len();
-            let mat = stack(resp.vecs, dim)?;
+            let dim = vecs.first().context("empty bge response")?.len();
+            let mat = stack(vecs, dim)?;
             let segs = units
                 .into_iter()
                 .map(|(span, text)| SpeechSegment { span, text })
@@ -110,18 +128,35 @@ pub fn build_index(
             dim_video,
             dim_audio,
             dim_speech,
-            models: ModelIds {
-                video: SIGLIP_CKPT.to_string(),
-                audio: CLAP_CKPT.to_string(),
-                speech: BGE_CKPT.to_string(),
-                whisper: WHISPER_SIZE.to_string(),
-            },
+            models: resolve_model_ids(client)?,
         },
         windows,
         video: stack(video_rows, dim_video)?,
         audio: stack(audio_rows, dim_audio)?,
         speech,
         speech_segments,
+    })
+}
+
+/// Record the checkpoints the running service actually loaded (queried from
+/// `/health`), so a later search can verify the query encoders match. Falls
+/// back to the compiled-in defaults only if an older service doesn't report
+/// them.
+fn resolve_model_ids(client: &InferClient) -> Result<ModelIds> {
+    let health = client.health().context("querying service /health for model ids")?;
+    Ok(match health.models {
+        Some(m) => ModelIds {
+            video: m.video,
+            audio: m.audio,
+            speech: m.speech,
+            whisper: m.whisper,
+        },
+        None => ModelIds {
+            video: SIGLIP_CKPT.to_string(),
+            audio: CLAP_CKPT.to_string(),
+            speech: BGE_CKPT.to_string(),
+            whisper: WHISPER_SIZE.to_string(),
+        },
     })
 }
 

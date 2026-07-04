@@ -42,6 +42,10 @@ pub enum Channel {
 pub struct ChannelScore {
     pub channel: Channel,
     pub z: f64,
+    /// Effective fusion weight applied to this channel for this query, after the
+    /// activation gate (`base_weight × confidence_multiplier`). ~0 means the
+    /// channel was gated out as having no relevant signal for the query.
+    pub weight: f64,
 }
 
 /// One search result: a time range plus why it matched.

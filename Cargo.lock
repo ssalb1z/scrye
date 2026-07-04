@@ -717,6 +717,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "serde",
+ "serde_json",
  "vindex-core",
 ]
 
@@ -725,6 +727,7 @@ name = "vindex-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "ndarray",
  "safetensors",
  "serde",

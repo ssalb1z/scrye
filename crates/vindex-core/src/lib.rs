@@ -6,6 +6,7 @@
 
 pub mod build;
 pub mod chunk;
+pub mod eval;
 pub mod fusion;
 pub mod index;
 pub mod infer;

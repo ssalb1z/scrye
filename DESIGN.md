@@ -5,13 +5,14 @@ chunks and enables **semantic search along the timeline**. Given a natural
 query like *"find the bit where batman jumps off a roof"* it returns the
 timestamp(s) of the matching moments so the user can skip straight there.
 
-Status: **working end-to-end (step 3 done)** — `vindex build` produces an index
-and `vindex search` returns ranked `[start,end]` ranges with per-channel
-attribution and transcript snippets. Validated on a generated clip (colored
-scenes + real speech): color queries land on the right scenes via the video
-channel; spoken lines are retrieved via the speech channel; fusion weights are
-tunable from the CLI. 16 Rust tests pass. Next: **step 4 — tuning** on real
-footage (see §10).
+Status: **working end-to-end + tuned on real benchmarks (step 4 underway)** —
+`vindex build` produces an index and `vindex search` returns ranked `[start,end]`
+ranges with per-channel attribution and transcript snippets. Validated and tuned
+against **Charades-STA** and **QVHighlights** via `vindex eval` (R@n,IoU=m +
+mIoU). Findings drove the defaults: video is the workhorse, equal-weight fusion
+underperforms it, so defaults are now down-weighted (`1.0/0.3/0.3`) plus a
+per-channel **activation gate** that suppresses noise channels per query (§4,
+§10). 23 Rust tests pass.
 
 **Implementation stack: hybrid Rust + Python.** Rust owns the application — CLI,
 ffmpeg orchestration, windowing, index format, fusion/search math, and (later) a
@@ -156,8 +157,17 @@ fused[w] = w_v·z_v[w] + w_a·z_a[w] + w_t·z_t[w]      # weights are CLI flags
 
 - Query-adaptive: no offline calibration constants.
 - Weights now meaningfully trade off channel importance.
-- *Known noise source (defer):* a channel with no relevant content still yields
-  mildly positive top z-scores. A per-channel activation floor fixes it later.
+- **Per-channel activation gate (implemented).** z-scoring forces every channel
+  to mean 0 / std 1, so a channel with *no* relevant content still produces a
+  top window at +2σ. Fused at full weight that noise competes with real signal —
+  which is exactly why equal-weight `all` fusion underperformed the best single
+  channel in the evals. The gate scales each channel's weight by its per-query
+  *confidence* (mean of its top z-scores, a sustained hotspot): the multiplier
+  ramps 0→1 between `floor` and `floor+ramp`. Calibration finding: the channels'
+  confidence distributions overlap (video ≈ audio ≈ 1.9; speech ≈ 1.25 is the
+  separable one), so a conservative `floor` (~1.0) mainly suppresses dead speech
+  and rescues naive weights; floors ≥1.4 start gating real video. The gate is
+  robustness, not peak performance — the dominant lever is the base weights.
 
 **Range construction.**
 1. Seed: take the top fused-score windows (and/or those above a z-threshold).
@@ -169,14 +179,50 @@ fused[w] = w_v·z_v[w] + w_a·z_a[w] + w_t·z_t[w]      # weights are CLI flags
 4. Return top-`k` ranges by score, with channel attribution = each channel's
    contribution at the peak window (e.g. `video +1.8z, audio +0.6z`).
 
+### Cross-video search (a series)
+
+`vindex search` also accepts a *directory of indices* (`season/*.vindex/`) and
+ranks moments across all of them — "find the scene, wherever in the series it
+is." The only change from single-video search is the **z-scoring scope**: each
+channel is normalized over **all windows of all videos pooled**, not per video.
+This is what makes scores comparable across episodes. Per-video z is scale/shift
+invariant to each video's own background, so it would put *every* episode's top
+window at ~the same +2σ regardless of whether the query is actually relevant to
+it — an irrelevant episode would surface a spurious hit at a competitive score.
+Pooling makes a truly relevant moment stand out globally while irrelevant
+episodes stay near 0. Ranges are still merged *within* each video (windows can't
+cross a video boundary), then ranked globally and truncated to `k`; the query is
+embedded once and scored against every index. Caveat: the activation gate is
+weaker here — its confidence statistic (top-few pooled z) grows with the pool
+size, so the down-weighted base weights (`1.0/0.3/0.3`) do most of the work.
+Brute-force over every window is fine for a series (tens of episodes); a
+library-scale corpus would want an ANN index.
+
 ---
 
 ## 5. CLI surface
 
 ```
 vindex build  movie.mp4 [--out movie.vindex/] [--window 2] [--stride 1] [--no-speech]
-vindex search movie.vindex/ "batman jumps off a roof" [-k 5] [--wv 1] [--wa 1] [--wt 1]
+vindex search movie.vindex/ "batman jumps off a roof" [-k 5] [--wv 1] [--wa 0.3] [--wt 0.3]
+              [--act-floor 1.0] [--act-ramp 0.5] [--no-gate]
+vindex search season/ "..."               # a dir of *.vindex/ → moments ranked across the series
+vindex eval   manifest.jsonl --videos DIR [--preset 'label=wv,wa,wt'] [--window 2] [--stride 1]
+              [--act-floor 1.0] [--act-ramp 0.5] [--no-gate] [--per-query out.jsonl]
+vindex serve  [--addr 127.0.0.1:8000]     # run the inference service in the foreground
 ```
+
+`build`/`search`/`eval` auto-spawn a detached inference service if one isn't
+already answering `--infer-url` (opt out with `VINDEX_NO_SPAWN`); `serve` runs it
+in the foreground. The venv is located via `VINDEX_INFER_DIR` (default `infer/`)
+and `VINDEX_PYTHON`.
+
+`eval` scores retrieval against VMR/temporal-grounding benchmarks (Charades-STA,
+QVHighlights, ActivityNet-Captions, …), building/caching one index per video and
+sweeping fusion-weight presets to quantify whether multi-channel fusion helps
+(R@n,IoU=m + mIoU). See `eval/`. The search path is split into `score_query`
+(per-channel embed+score, once per query) and `rank` (pure fusion+merge math),
+so a preset sweep re-ranks cached scores without re-embedding.
 
 ## 6. Project layout (Cargo workspace + Python service)
 
@@ -223,15 +269,20 @@ connect to an already-running instance.
 
 **Wire protocol (minimize data shuffled).** Rust writes ffmpeg output to temp
 files and passes **file paths** to the service (same machine); the service reads
-them and returns vectors. JSON for control; vectors returned packed (base64 f32
-or a `safetensors` blob) rather than huge float arrays.
+them and returns vectors. JSON for control; every `/embed/*` response returns a
+**packed** matrix (base64 little-endian f32 + `shape`) rather than JSON float
+arrays — a long build embeds thousands of 512/768-d vectors, and packing is
+~3-4× smaller and far cheaper to parse. Video and audio are **batched** (one
+request per group of windows, `EMBED_BATCH=16`) so the per-call inference
+overhead is amortized across a single forward pass. `/health` reports the loaded
+checkpoint ids so the CLI can reject an index built with different encoders.
 
 ```
-POST /embed/video   {frame_paths, window}                   -> {vec: [f32; D]}
-POST /embed/audio   {wav_path}                               -> {vec: [f32; D]}
-POST /embed/text    {texts:[..], encoder:"siglip_text"|"clap_text"|"bge"} -> {vecs:[[f32]]}
+POST /embed/video   {items:[{frame_paths, window}, ...]}     -> {shape:[N,D], data:<b64 f32>}
+POST /embed/audio   {wav_paths:[..]}                          -> {shape:[N,D], data:<b64 f32>}
+POST /embed/text    {texts:[..], encoder:"siglip_text"|"clap_text"|"bge"} -> {shape:[N,D], data:<b64 f32>}
 POST /transcribe    {wav_path}                               -> {segments:[{start,end,text,words}]}
-GET  /health                                                 -> {ok, models_loaded}
+GET  /health                                                 -> {ok, models_loaded, models:{video,audio,speech,whisper}}
 ```
 
 **Index on disk** (`movie.vindex/`): one `index.safetensors` holding the
@@ -286,21 +337,52 @@ is read/written natively by both Rust and Python.
   multilingual content.
 - ✅ A channel with too little data (e.g. near-silent video) is dropped from
   fusion rather than z-scored into noise.
+- ✅ **Default fusion weights down-weighted to `1.0/0.3/0.3`** (not equal) — equal
+  weights let audio/speech z-score noise beat the video signal (validated on
+  Charades-STA + QVHighlights). Audio/speech are a light vote, not co-equal.
+- ✅ **Per-channel activation gate** scales each channel's weight by its per-query
+  confidence (mean top z-scores), ramping 0→1 over `[floor, floor+ramp]` (default
+  `1.0`/`0.5`). Suppresses a channel that's pure noise for a query (esp. speech on
+  non-speech queries) and keeps naive weights from cratering; `--no-gate` disables.
 - ✅ Empty/silent audio windows (or windows past the end of the audio track) are
   padded with silence before CLAP — its feature extractor divides by waveform
   length and crashes on empty input.
+- ✅ **Cross-video (series) search**: `search` on a directory of `*.vindex/`
+  ranks moments across all of them, z-scoring each channel over the **pooled**
+  corpus (not per video) so scores compare across episodes; ranges merge within
+  a video, then rank globally. Query embedded once. Brute-force (fine for a
+  series; ANN later for library scale). Mode chosen: moment retrieval across the
+  corpus (not whole-episode document retrieval).
+- ✅ **Batched + packed inference wire protocol**: `/embed/{video,audio,text}`
+  return base64 little-endian f32 matrices (not JSON arrays); video/audio embed
+  a batch of windows per request (`EMBED_BATCH=16`). Big build-time win.
+- ✅ **Service lifecycle**: `vindex serve` runs the service in the foreground;
+  other commands auto-spawn a detached instance and poll `/health`
+  (`VINDEX_INFER_DIR`/`VINDEX_PYTHON`/`VINDEX_NO_SPAWN`).
+- ✅ **Model-id guard**: the index records the checkpoints `/health` reported at
+  build time; `search`/`eval` reject an index whose video/audio/speech encoders
+  differ from the running service.
 
 ## 10. Open questions (to iterate)
 
-0. **Service lifecycle** — CLI auto-spawn vs. require a running `infer` service;
-   how to point at the venv/python; readiness/timeout handling on `/health`.
-1. **Fusion tuning** (mechanism settled; values open) — default weights `w_v/w_a/w_t`,
-   and the `seed_floor` value. *Note:* a seed floor turned out to be **required**,
-   not optional — the overlapping window grid (stride < window) means consecutive
-   windows always touch, so without a floor the merge step bridges every hotspot
-   into one range. Implemented as `SearchParams.seed_floor` (default `0.0`).
-   Still open: a per-channel activation floor to suppress noise from channels
-   with no relevant content.
+0. **Service lifecycle** — **done.** `vindex serve` runs the service in the
+   foreground; every other command auto-spawns a *detached* instance (new
+   process group, logs → `$TMPDIR/vindex-infer.log`) when none answers `/health`
+   and polls readiness (45s timeout). `VINDEX_INFER_DIR` / `VINDEX_PYTHON` locate
+   the venv (default `infer/.venv/bin/python`); `VINDEX_NO_SPAWN` opts out.
+1. **Fusion tuning** (mechanism + values now settled by eval). Defaults are
+   `w_v/w_a/w_t = 1.0/0.3/0.3` (down-weighted audio/speech) plus the activation
+   gate at `floor=1.0, ramp=0.5`. *Evidence (Charades-STA + QVHighlights):* video
+   is the workhorse; equal-weight `all` (1,1,1) *underperforms* video alone, and a
+   light audio/speech vote beats both. Shipped defaults score mIoU 0.520 on the
+   QVH sample (top of the ablation) vs 0.424 for the old 1,1,1 default.
+   - *Seed floor* turned out to be **required**, not optional — the overlapping
+     window grid (stride < window) means consecutive windows always touch, so
+     without a floor the merge step bridges every hotspot into one range.
+     Implemented as `SearchParams.seed_floor` (default `0.0`).
+   - *Per-channel activation floor* — **done** (`SearchParams.gate`, see §4). It's
+     a robustness lever (rescues naive weights, suppresses dead channels), not a
+     peak-performance one; base weights dominate.
 2. **Range peak vs. score** — using max member score for ranking; revisit whether
    mean or a length-aware score ranks "moments" better. Pick `--gap` default.
    *Observed in the demo:* the peak window (highest fused score) isn't always the
@@ -314,6 +396,18 @@ is read/written natively by both Rust and Python.
    resolution; batch sizes for encoding.
 5. **LanguageBind checkpoint variants** — which exact video/audio checkpoints
    (FT vs. merged) and their tradeoffs.
-6. **Index versioning** — store model ids/versions in `meta.json` so a stale
-   index built with a different model is detected and rejected.
+7. **Cross-video search follow-ups** — (a) the corpus path is un-benchmarked;
+   per-video R@n/mIoU doesn't measure "found the right episode" — needs a
+   corpus-retrieval metric and a multi-video benchmark. (b) The gate is weak
+   corpus-wide (confidence grows with pool size) — consider a pool-size-aware or
+   per-video-then-aggregated confidence. (c) Brute-force NN over every window
+   won't scale past a series; an ANN index (e.g. HNSW) is the library-scale
+   path. (d) A `search --videos a.vindex,b.vindex` explicit-list form, and/or
+   recursive discovery, if flat-directory discovery proves too rigid.
+6. **Index versioning** — **done.** The index records the checkpoint ids the
+   service actually reported at build time (`meta.models`, queried from
+   `/health`), and `search`/`eval` reject an index whose video/audio/speech
+   encoders differ from the running service (Whisper is build-time-only, so a
+   Whisper difference is allowed). A stale on-disk layout is still caught by
+   `INDEX_VERSION`.
 ```

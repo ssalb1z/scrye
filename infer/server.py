@@ -28,13 +28,19 @@ class EmbedTextRequest(BaseModel):
     encoder: str  # "siglip_text" | "clap_text" | "bge"
 
 
-class EmbedVideoRequest(BaseModel):
+class VideoWindow(BaseModel):
     frame_paths: list[str]
     window: TimeSpan
 
 
+class EmbedVideoRequest(BaseModel):
+    # One entry per window; each window's frames are mean-pooled into one vector.
+    items: list[VideoWindow]
+
+
 class EmbedAudioRequest(BaseModel):
-    wav_path: str
+    # One wav path per window.
+    wav_paths: list[str]
 
 
 class TranscribeRequest(BaseModel):
@@ -48,6 +54,7 @@ def health() -> dict:
         "ok": True,
         "models_loaded": all(detail.values()),
         "detail": detail,
+        "models": models.model_ids(),
     }
 
 
@@ -57,21 +64,24 @@ def embed_text(req: EmbedTextRequest) -> dict:
         vecs = models.embed_text(req.encoder, req.texts)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-    return {"vecs": models.l2_normalize(vecs).tolist()}
+    return models.pack_matrix(models.l2_normalize(vecs))
 
 
 @app.post("/embed/video")
 def embed_video(req: EmbedVideoRequest) -> dict:
-    if not req.frame_paths:
-        raise HTTPException(status_code=400, detail="no frame_paths provided")
-    vec = models.get_siglip().embed_image(req.frame_paths)
-    return {"vec": models.l2_normalize(vec).tolist()}
+    if not req.items:
+        raise HTTPException(status_code=400, detail="no windows provided")
+    windows = [it.frame_paths for it in req.items]
+    vecs = models.get_siglip().embed_image_batch(windows)
+    return models.pack_matrix(vecs)  # already L2-normalized per window
 
 
 @app.post("/embed/audio")
 def embed_audio(req: EmbedAudioRequest) -> dict:
-    vec = models.get_clap().embed_audio(req.wav_path)
-    return {"vec": models.l2_normalize(vec).tolist()}
+    if not req.wav_paths:
+        raise HTTPException(status_code=400, detail="no wav_paths provided")
+    vecs = models.get_clap().embed_audio_batch(req.wav_paths)
+    return models.pack_matrix(models.l2_normalize(vecs))
 
 
 @app.post("/transcribe")

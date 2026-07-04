@@ -19,10 +19,15 @@ pub struct Weights {
 
 impl Default for Weights {
     fn default() -> Self {
+        // Down-weighted audio/speech, not equal weights. The Charades/QVHighlights
+        // evals showed video is the workhorse and equal-weight fusion (1,1,1)
+        // *underperforms* video alone — audio/speech z-score noise drowns the
+        // signal. A light audio/speech vote (paired with the activation gate)
+        // helps recall without hurting precision. See DESIGN §10.
         Self {
             video: 1.0,
-            audio: 1.0,
-            speech: 1.0,
+            audio: 0.3,
+            speech: 0.3,
         }
     }
 }
@@ -44,6 +49,72 @@ pub struct Fused {
     pub z_video: Option<Vec<f64>>,
     pub z_audio: Option<Vec<f64>>,
     pub z_speech: Option<Vec<f64>>,
+    /// Effective weights actually used per channel after the activation gate
+    /// (`base × confidence multiplier`); 0 for absent or gated-out channels.
+    pub applied: Weights,
+}
+
+/// Per-channel activation gate: attenuates a channel whose evidence for *this
+/// query* is weak, so an irrelevant channel can't z-score its way into noise.
+///
+/// Motivation (DESIGN §10): z-scoring forces every channel to mean 0 / std 1, so
+/// even a channel with no relevant content always has *some* window at +2σ. Fused
+/// at full weight, that noise competes with real signal from other channels —
+/// which is exactly why equal-weight `all` fusion underperformed the best single
+/// channel in the Charades/QVHighlights evals.
+///
+/// The gate scales each channel's weight by its [`channel_confidence`] (the mean
+/// of its top z-scores — a *sustained* hotspot, not a lone spike): the multiplier
+/// ramps linearly from 0 at `floor` to 1 at `floor + ramp`. A flat noise channel
+/// sits near the statistical max of N≈normal samples (~2–3σ for typical window
+/// counts) and is suppressed; a channel with a true moment clears the floor.
+#[derive(Debug, Clone, Copy)]
+pub struct ActivationGate {
+    /// Confidence below which a channel is fully gated out.
+    pub floor: f64,
+    /// Confidence span over which the multiplier ramps 0→1 (0 = hard step).
+    pub ramp: f64,
+}
+
+impl ActivationGate {
+    /// A no-op gate: every present channel passes at its full base weight.
+    pub fn disabled() -> Self {
+        Self {
+            floor: f64::NEG_INFINITY,
+            ramp: 0.0,
+        }
+    }
+
+    /// Weight multiplier in `[0, 1]` for a channel with the given confidence.
+    pub fn multiplier(&self, confidence: f64) -> f64 {
+        if self.floor.is_infinite() {
+            return 1.0;
+        }
+        if self.ramp <= 0.0 {
+            return if confidence >= self.floor { 1.0 } else { 0.0 };
+        }
+        ((confidence - self.floor) / self.ramp).clamp(0.0, 1.0)
+    }
+}
+
+impl Default for ActivationGate {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+/// A channel's per-query confidence: the mean of its top few z-scores. Using a
+/// small top-set rather than the single max rewards a *sustained* hotspot (a real
+/// moment usually spans several adjacent windows) over a lone outlier spike.
+pub fn channel_confidence(z: &[f64]) -> f64 {
+    const TOP: usize = 3;
+    if z.is_empty() {
+        return 0.0;
+    }
+    let mut v: Vec<f64> = z.to_vec();
+    v.sort_by(|a, b| cmp_desc(*a, *b));
+    let t = v.len().min(TOP);
+    v[..t].iter().sum::<f64>() / t as f64
 }
 
 /// A contiguous merged range with its peak window and ranking score.
@@ -71,23 +142,37 @@ pub fn zscore(scores: &[f64]) -> Vec<f64> {
     scores.iter().map(|s| (s - mean) / std).collect()
 }
 
-/// Normalize each present channel and combine into a weighted-sum fused score
-/// per window.
-pub fn fuse(n_windows: usize, raw: &ChannelRaw, w: Weights) -> Fused {
+/// Normalize each present channel, apply the activation `gate` to derive each
+/// channel's effective weight for this query, and combine into a weighted-sum
+/// fused score per window. Pass [`ActivationGate::disabled`] for plain weighted
+/// fusion.
+pub fn fuse(n_windows: usize, raw: &ChannelRaw, w: Weights, gate: ActivationGate) -> Fused {
     let z_video = raw.video.as_ref().map(|s| zscore(s));
     let z_audio = raw.audio.as_ref().map(|s| zscore(s));
     let z_speech = raw.speech.as_ref().map(|s| zscore(s));
 
+    // Effective weight = base weight × per-query confidence multiplier. An absent
+    // channel contributes nothing.
+    let eff = |base: f64, z: &Option<Vec<f64>>| match z {
+        Some(zz) => base * gate.multiplier(channel_confidence(zz)),
+        None => 0.0,
+    };
+    let applied = Weights {
+        video: eff(w.video, &z_video),
+        audio: eff(w.audio, &z_audio),
+        speech: eff(w.speech, &z_speech),
+    };
+
     let mut fused = vec![0.0; n_windows];
     for (i, f) in fused.iter_mut().enumerate() {
         if let Some(z) = &z_video {
-            *f += w.video * z[i];
+            *f += applied.video * z[i];
         }
         if let Some(z) = &z_audio {
-            *f += w.audio * z[i];
+            *f += applied.audio * z[i];
         }
         if let Some(z) = &z_speech {
-            *f += w.speech * z[i];
+            *f += applied.speech * z[i];
         }
     }
 
@@ -96,6 +181,7 @@ pub fn fuse(n_windows: usize, raw: &ChannelRaw, w: Weights) -> Fused {
         z_video,
         z_audio,
         z_speech,
+        applied,
     }
 }
 
@@ -203,9 +289,60 @@ mod tests {
             audio: None,
             speech: None,
         };
-        let f = fuse(2, &raw, Weights::default());
+        let f = fuse(2, &raw, Weights::default(), ActivationGate::disabled());
         assert!(f.z_audio.is_none());
         assert!(f.fused[1] > f.fused[0]);
+        assert_eq!(f.applied.audio, 0.0); // absent channel → zero effective weight
+        assert!(f.applied.video > 0.0);
+    }
+
+    #[test]
+    fn confidence_is_top_mean() {
+        // top-3 mean of z-scores; a lone spike is tempered by its neighbours.
+        let c = channel_confidence(&[3.0, -1.0, 0.0, 1.0, 2.0]);
+        assert!((c - (3.0 + 2.0 + 1.0) / 3.0).abs() < 1e-9);
+        // fewer than 3 elements: mean of what's there.
+        assert!((channel_confidence(&[4.0, 2.0]) - 3.0).abs() < 1e-9);
+        assert_eq!(channel_confidence(&[]), 0.0);
+    }
+
+    #[test]
+    fn gate_multiplier_ramps() {
+        let g = ActivationGate { floor: 2.0, ramp: 1.0 };
+        assert_eq!(g.multiplier(1.5), 0.0); // below floor → gated out
+        assert_eq!(g.multiplier(2.0), 0.0); // at floor → still 0
+        assert!((g.multiplier(2.5) - 0.5).abs() < 1e-9); // halfway up the ramp
+        assert_eq!(g.multiplier(3.0), 1.0); // top of ramp → full
+        assert_eq!(g.multiplier(9.0), 1.0); // clamped
+        // hard step when ramp == 0
+        let hard = ActivationGate { floor: 2.0, ramp: 0.0 };
+        assert_eq!(hard.multiplier(1.99), 0.0);
+        assert_eq!(hard.multiplier(2.0), 1.0);
+        // disabled gate always passes
+        assert_eq!(ActivationGate::disabled().multiplier(-100.0), 1.0);
+    }
+
+    #[test]
+    fn gate_suppresses_flat_noise_channel() {
+        // Video has a real, sustained hotspot (windows 4-6); audio is flat noise
+        // with one lone spike. The gate should keep video at full weight and gate
+        // audio toward 0 — its top-3 z-mean is diluted by the surrounding flatness.
+        let raw = ChannelRaw {
+            video: Some(vec![0.0, 0.0, 0.0, 0.0, 10.0, 10.0, 10.0, 0.0, 0.0, 0.0]),
+            audio: Some(vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.3]),
+            speech: None,
+        };
+        let w = Weights { video: 1.0, audio: 1.0, speech: 0.0 };
+        let gate = ActivationGate { floor: 1.0, ramp: 0.5 };
+        let f = fuse(10, &raw, w, gate);
+        // Video's sustained hotspot clears the floor; audio's lone spike doesn't.
+        assert!((f.applied.video - 1.0).abs() < 1e-9);
+        assert!(f.applied.audio < 0.5);
+        // Video's hotspot still wins the peak.
+        let peak = (0..10)
+            .max_by(|&a, &b| f.fused[a].partial_cmp(&f.fused[b]).unwrap())
+            .unwrap();
+        assert!((4..=6).contains(&peak));
     }
 
     #[test]

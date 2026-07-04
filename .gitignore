@@ -2,3 +2,7 @@
 *.vindex/
 infer/.venv/
 __pycache__/
+
+# Benchmark datasets and derived artifacts — large (tens of GB) video corpora
+# (Charades, QVHighlights, …) plus their cached indices/manifests. Kept local.
+/eval/data/

@@ -37,16 +37,22 @@ Models download from the HF Hub on first use (~1.5 GB total) and are cached.
 .venv/bin/python server.py --host 127.0.0.1 --port 8000
 ```
 
-Models lazy-load on first request, so the server is up immediately; `/health`
-reports which are loaded.
+Usually you don't run this directly — `vindex` auto-spawns it (or `vindex serve`
+runs it in the foreground). Models lazy-load on first request, so the server is
+up immediately; `/health` reports which are loaded and the checkpoint ids.
 
 ## Endpoints
 
+Every `/embed/*` response is a **packed matrix**: `{shape:[N,D], dtype:"f32",
+data:"<base64 little-endian f32>"}` — cheaper to ship/parse than JSON arrays.
+Video and audio are batched (one request embeds many windows in a single forward
+pass).
+
 ```
-GET  /health         -> {ok, models_loaded, detail:{siglip,clap,bge,whisper}}
-POST /embed/text     {texts:[..], encoder:"siglip_text"|"clap_text"|"bge"} -> {vecs:[[f32]]}
-POST /embed/video    {frame_paths:[..], window:{start,end}}                -> {vec:[f32]}
-POST /embed/audio    {wav_path}                                            -> {vec:[f32]}
+GET  /health         -> {ok, models_loaded, detail:{...}, models:{video,audio,speech,whisper}}
+POST /embed/text     {texts:[..], encoder:"siglip_text"|"clap_text"|"bge"} -> packed [N,D]
+POST /embed/video    {items:[{frame_paths:[..], window:{start,end}}, ..]}  -> packed [N,D]
+POST /embed/audio    {wav_paths:[..]}                                      -> packed [N,D]
 POST /transcribe     {wav_path}  (VAD + word timestamps)                   -> {segments:[..]}
 ```
 
